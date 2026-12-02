@@ -1,0 +1,7 @@
+.env
+data
+.gocache
+.gomodcache
+doubao-relay-web
+doubao-relay-web.exe
+*.out

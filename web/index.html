@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>账号 · 豆包中继</title>
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/auto-refresh.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><span class="mark">豆</span><span class="brandText"><strong>豆包中继</strong><em>WEB · 0.1</em></span></a>
+  <button id="logout" hidden>退出管理</button>
+</header>
+<div class="shell">
+  <aside class="side">
+    <nav id="nav" aria-label="管理页面"></nav>
+    <div class="service" id="service"></div>
+  </aside>
+  <main>
+    <p id="notice" role="status" hidden></p>
+    <section id="login" class="loginCard" hidden>
+      <h1>管理登录</h1>
+      <p>请输入部署时在 <code>.env</code> 里设置的管理密码。它和客户端使用的 API Key 不是同一件事。</p>
+      <form id="loginForm">
+        <label for="password">管理密码</label>
+        <input id="password" type="password" autocomplete="current-password" placeholder="RELAY_ADMIN_PASSWORD" required>
+        <button class="primary">进入控制台 →</button>
+      </form>
+    </section>
+    <div id="content" hidden></div>
+    <footer>豆包中继 · 把豆包网页额度变成 OpenAI 兼容接口 · 服务地址 <code id="footerURL"></code></footer>
+  </main>
+</div>
+</body>
+</html>
