@@ -9,7 +9,8 @@
 | 主机 | macOS 14（darwin/arm64） |
 | Go | 1.25.3 darwin/arm64（官方发行包，解压到临时目录使用） |
 | 浏览器 | Google Chrome，通过 `playwright-core` 驱动，headless |
-| Docker | **CLI 存在，daemon 未运行**，本机未安装 Docker Desktop |
+| Docker | 通过 **colima** 启动 daemon（Server 29.5.2 linux/arm64），镜像已真实构建并运行 |
+| 镜像体积 | 1.23GB → **884MB**（删掉 headless 用不到的 Mesa/LLVM/DRI 后实测仍能正常渲染豆包） |
 
 ## 已执行并通过
 
@@ -17,14 +18,14 @@
 | --- | --- |
 | `gofmt -l .` | 无输出（全部已格式化） |
 | `go vet ./...` | 通过 |
-| `go test -race ./...` | **30 项全部通过，无数据竞争** |
+| `go test -race ./...` | **42 项全部通过，无数据竞争** |
 | `node --check web/app.js` | 通过 |
 | `node --check web/auto-refresh.js` | 通过 |
 | 交叉编译 | `darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`、`windows/amd64` 均构建成功（`CGO_ENABLED=0`） |
 | `go:embed` 资源 | 二进制内确认包含 `web/app.js`、`web/style.css` 等前端内容 |
 | `compose.yaml` / `publish.yml` | 用 YAML 解析器读取通过，服务、端口映射、卷、环境变量键均符合预期 |
 
-## 22 项测试
+## 42 项测试
 
 1. `TestEncryptedPersistence`：AES-GCM 恢复；明文凭据不出现在 `state.enc`；错误主密钥与篡改文件均失败关闭。
 2. `TestAccountLifecycle`：重命名、置顶、上下移、耗尽恢复、启停、删除。
@@ -48,45 +49,75 @@
 20. `TestConsoleAssetsServed`：五个页面路径与三个静态资源，CSP 含媒体放行指令。
 21. `TestHealthcheckPortResolution`：`RELAY_LISTEN` 覆盖端口时健康检查端口一致。
 22. `TestKeygenOutputShape`：`keygen` 输出是单个不含空白的 32 字节 Base64。
+23. `TestProbeAccountRequestsTrailingSlashPath`：校验请求直接用带尾斜杠路径，不依赖重定向。
+24. `TestHTTPClientFollowsSameHostRedirect`：同主机重定向被跟随且 307 保留 POST。
+25. `TestProbeAccountDetectsExpiredSession`：HTTP 200 + `error_code:13` 识别为过期。
+26. `TestProbeAccountRejectsCrossHostRedirect`：跨主机重定向按失效处理且不跟随。
+27. `TestCDPImportReadsCookieJar`：真实 WebSocket 握手 + `Storage.getCookies`，只保留 doubao 域。
+28. `TestCDPFallsBackToNetworkCookies`：`Storage` 失败时回退 `Network.getCookies`。
+29. `TestProbeCDPStates` / `TestProbeCDPReportsLogin`：未配置/连不上/未登录/已登录四态。
+30. `TestCookieSessionIDDetection`：sessionid 提取与空值处理。
+31. `TestCookieHeaderFromRequiresUsableJar`：Cookie 条数统计与头部拼接。
+32. `TestLoginKeyCodeMapping`：Enter/Backspace/Tab 的 DevTools 键码。
+33. `TestBrowserFrameWithoutSession`：无会话时如实返回未运行。
+34. `TestBrowserInputWithoutSession`：点击/输入/按键/导入在无会话时报错而非崩溃。
+35. `TestBrowserNavigateRejectsNonHTTPS`：只允许 https 导航。
+36. `TestResolveBrowserBinaryHonoursOverride`：`RELAY_BROWSER_BIN` 优先。
+37. `TestLoginSessionIdleTimeoutConstant`：空闲超时与视口下限。
+38. `TestImportRejectsThinJar`：无登录态时导入明确失败。
+39. `TestBrowserStatusJSONShape`：帧接口字段名契约。
+40. `TestStopLoginBrowserIsIdempotent`：重复停止不 panic。
+41. `TestLoginProfileUnderDataDir`：登录 profile 落在数据卷内。
+42. （含既有 22 项）
 
-## 登录方式重做：两个真实缺陷
+## Docker 默认部署下的登录重做
 
-这一节的结论来自对**真实 `www.doubao.com`** 的只读探测（无 Cookie，不消耗额度），以及用 DevTools 协议夹具代替真实浏览器。
+默认部署形态是 Docker，容器没有显示器，也连不到宿主机的浏览器调试端口。第一次实现把「手动复制 Cookie」当主路径，这个方向在 Docker 下不成立，已整体重做。
 
-### 缺陷一：账号校验永远失败（这就是「用不了」）
+### 先确认容器方案的物理约束（实测）
 
-`POST /passport/account/info/v2` 在真实上游返回 **307**，重定向到带尾斜杠的同一路径：
-
-```
-POST /passport/account/info/v2?... -> 307 -> /passport/account/info/v2/?...
-```
-
-而原来的 HTTP 客户端被配置成**从不跟随重定向**。于是每一次登录态校验都拿到 307，被判成「登录态失效」——即使 Cookie 完全正常。实测：
-
-| 请求 | 结果 |
+| 检查 | 结果 |
 | --- | --- |
-| 裸路径（不带 Cookie） | 307 |
-| 裸路径 + 跟随重定向 | 200 `{"data":{"error_code":13,...}}` |
-| 带尾斜杠路径（直接） | 200 |
+| 宿主 Chrome 调试端口从容器访问 | 通，但 **HTTP 500**——DevTools 拒绝非 `localhost` 的 `Host` 头；改写 Host 后才返回 200 |
+| Alpine 仓库有 Chromium | 有，`Chromium 142.0.7444.59` |
+| 容器内 Chromium 能启动 CDP | 能，`/json/version` 正常 |
+| 容器内 Chromium 能打开豆包 | 能，标题 `豆包 - 字节跳动旗下 AI 智能助手` |
+| 豆包登录方式 | 手机号 / 飞书 / 抖音 / **扫码（App）**；窄视口下不出现扫码入口，宽视口（1280）才有 |
+| CDP 截图 | 可用，JPEG 约 40–55KB |
+| CDP 点击 / 输入转发 | 可用，点击登录后页面中心亮度 254.7 → 203.1（弹窗遮罩） |
 
-**修复**：校验请求直接使用带尾斜杠的路径；同时把客户端改成「同主机同协议的重定向才跟随」，跨主机重定向仍然按登录态失效处理（那才是真正的失效信号）。
+结论：**容器内自带 Chromium、把画面投到管理页**是 Docker 下唯一稳定成立的登录方案。
 
-### 缺陷二：过期会话是 HTTP 200
+### 实现
 
-上游用 HTTP 200 + `{"data":{"error_code":13,"description":"会话过期，请重新登录"}}` 表示过期。原来的实现只看 HTTP 状态码，会把过期会话当成「账号信息解析失败」。
+- `browser.go`：在容器内拉起 Chromium（`--headless=new --no-sandbox`），连上它自己的 DevTools；
+- 固定 `Emulation.setDeviceMetricsOverride` 到 1280×860，使截图像素与点击坐标 1:1 对应；
+- 管理页把截图作为 `<img>` 显示，点击按比例换算成 CSS 像素转发 `Input.dispatchMouseEvent`；
+- 文字通过 `Input.insertText` 输入，回车/回退走 `Input.dispatchKeyEvent`；
+- 每 1.5 秒刷新一帧（已登录后 4 秒），登录态由 `Storage.getCookies` 里是否存在 `sessionid` 判定；
+- 导入成功后**自动关闭浏览器**；15 分钟无操作也会自动关闭；
+- 单实例锁 + 独立 profile（在 `/data` 卷内），避免并发启动或容器重启丢登录态。
 
-**修复**：解析 `error_code`，把 `13` 标记为 `expired`，界面显示「登录态失效」而不是「未知原因」；网络超时与登录失效因此在界面上可区分。
+### 顺带修掉的两个上游缺陷
 
-### 登录方式本身
+1. **账号校验被 307 挡住**：`POST /passport/account/info/v2` 在真实上游 307 到带尾斜杠的同一路径，而客户端原来不跟随重定向，导致每次校验都判「登录态失效」。改为直接请求带尾斜杠的路径，并且只跟随同主机同协议重定向。
+2. **过期会话是 HTTP 200**：上游用 `{"data":{"error_code":13}}` 表示过期，原来只看状态码会误判。现在解析 `error_code` 并标记 `expired`。
 
-原来的唯一路径是「手动从 DevTools 复制整段 Cookie」——既原始，又因为缺陷一而根本走不通。
+### 真实 Docker 镜像验证
 
-**重做**：新增基于 **Chrome DevTools Protocol** 的一键导入。实现要点：
+镜像 `doubao-relay-web:final`（含 Chromium）实际运行：
 
-- 自写 RFC 6455 WebSocket 客户端（`wsclient.go`），只依赖标准库，保持「单静态二进制」不变；
-- `cdp.go` 通过 `/json/list` 选中豆包标签页，用 `Storage.getCookies` 读整个 jar（找不到时回退 `Network.getCookies`），只保留 `doubao.com` 域，绝不上报其他站点 Cookie；
-- 三种状态如实区分：未配置 / 连不上 / 已连接但未登录 / 已登录；
-- 手动粘贴降级为折叠的「备用」入口。
+| 检查 | 结果 |
+| --- | --- |
+| 镜像构建 | 成功 |
+| 容器启动 / `/health` | `{"status":"ok"}` |
+| 镜像内 Chromium | `/usr/bin/chromium` → `Chromium 142.0.7444.59 Alpine Linux` |
+| 「启动登录浏览器」 | 2.1 秒返回，日志记录 pid 与 CDP 端口 |
+| 帧接口 | 返回豆包页面，`url=https://www.doubao.com/chat/`，11 条 Cookie |
+| 点击转发 | 生效，弹窗打开（亮度 254.7 → 203.1） |
+| 注入假 sessionid 后 | `logged_in=true`，13 条 Cookie |
+| 导入 | 落库成功，`source=container-browser`；真实上游返回「会话过期」（说明 307 修复生效，且假 sessionid 被正确识别） |
+| 导入后 | 浏览器进程数 0，日志「已关闭容器内登录浏览器」 |
 
 ## 浏览器实测（假上游）
 
@@ -134,10 +165,11 @@ POST /passport/account/info/v2?... -> 307 -> /passport/account/info/v2/?...
 
 | 项目 | 原因 / 现状 |
 | --- | --- |
-| `docker build` 与 `docker compose up` | 本机只有 Docker CLI，daemon 未运行且未安装 Docker Desktop。**镜像构建未验证**；Dockerfile 中的每一步（`go test`、`CGO_ENABLED=0 GOOS=linux go build`、`web/` 存在性检查）已逐条在临时目录手工执行通过 |
+| `docker compose up` | 用 `docker run` 等价参数验证过；compose 文件本身已用 YAML 解析器校验，未执行 `docker compose up` |
 | 真实豆包账号 | 没有登录、没有读取宿主凭据、没有发起消耗额度的请求 |
 | 参考图上传（ImageX/TOS） | 需要真实登录态才能拿到上传凭证；本机未验证 |
-| 真实已登录浏览器 | 沙箱里 Chrome 无法稳定连外网，CDP 导入用**协议夹具**（真实 WebSocket 握手 + DevTools 报文）验证，没有对真实登录态操作过 |
+| 真人扫码登录 | 需要你的豆包 App；自动化只能验证到「浏览器就绪 + 截图 + 点击 + 识别 sessionid + 落库」 |
+| 宿主机浏览器直连（`DOUBAO_CDP_URL`） | 保留为原生部署的可选路径，Docker 下不推荐 |
 | CDP 调用传输 | 只实现了「登录读取 Cookie」，上游调用仍走服务端 HTTP |
 | 上游协议真实性 | 依据参考项目源码与其实测结论实现，**未经真实上游对话验证** |
 
@@ -154,4 +186,4 @@ POST /passport/account/info/v2?... -> 307 -> /passport/account/info/v2/?...
 | 测试用修改 `Upstream.base` 的方式复跑请求，与后台 goroutine 竞争（`-race` 抓到） | 改为检查假上游已记录的请求 |
 | 账号校验请求被 307 挡住，登录态永远判失效（**「用不了」的直接原因**） | 改用带尾斜杠路径，并只跟随同主机重定向；4 项测试覆盖 |
 | 过期会话（HTTP 200 + `error_code:13`）被当成解析失败 | 解析 `error_code` 并标记 `expired` |
-| 登录只能手动翻 DevTools 复制 Cookie | 新增 CDP 一键导入（自写 WebSocket + `Storage.getCookies`），手动方式降级为备用 |
+| 登录只能手动翻 DevTools 复制 Cookie | 改为容器内浏览器 + 管理页内嵌画面，扫码登录；手动方式降级为备用 |

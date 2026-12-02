@@ -219,3 +219,9 @@ td code{font-size:11.5px}
 .manualPanel summary:hover{color:var(--text)}
 .manualPanel[open] summary{margin-bottom:6px}
 .manualPanel form{margin-top:12px}
+
+/* 容器内登录浏览器 */
+.loginView{margin-top:14px;border:1px solid #2c3a4b;border-radius:10px;overflow:hidden;background:#05090d}
+.loginShot{display:block;width:100%;height:auto;cursor:crosshair;user-select:none;-webkit-user-drag:none}
+.loginActions{margin-top:12px;align-items:center;gap:8px;flex-wrap:wrap}
+.loginTypeInput{flex:1;min-width:180px;width:auto}

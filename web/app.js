@@ -603,7 +603,7 @@ function cookiePanel() {
   );
   head.append(info);
   box.append(head);
-  box.append(cdpPanel());
+  box.append(loginBrowserPanel());
 
   const details = el('details', undefined, 'manualPanel');
   const summary = el('summary', '手动粘贴 Cookie（备用）');
@@ -655,92 +655,195 @@ function cookiePanel() {
   return box;
 }
 
-/* 浏览器导入：读取已登录豆包的调试浏览器 Cookie */
-function cdpPanel() {
+/* 容器内浏览器登录：直接在这个页面里显示并操作容器中的 Chromium */
+let loginBrowserTimer = null;
+
+function stopLoginBrowserPolling() {
+  if (loginBrowserTimer) {
+    clearTimeout(loginBrowserTimer);
+    loginBrowserTimer = null;
+  }
+}
+
+function loginBrowserPanel() {
   const box = el('div', undefined, 'cdpPanel');
+  const intro = el('p', '中继会在容器内启动一个浏览器，直接显示在下方。用豆包 App 扫码即可登录，不用打开开发者工具、也不用手动复制 Cookie。', 'panelHint');
+  box.append(intro);
+
   const row = el('div', undefined, 'cdpRow');
   const status = el('div', undefined, 'cdpStatus');
-  status.append(el('span', undefined, 'spinner'), el('span', '正在检查调试浏览器…'));
-  row.append(status);
-
-  const buttons = el('div', undefined, 'actions');
-  const importBtn = el('button', '从浏览器导入', 'primary');
-  importBtn.type = 'button';
-  importBtn.disabled = true;
-  const refreshBtn = el('button', '重新检测');
-  refreshBtn.type = 'button';
-  buttons.append(importBtn, refreshBtn);
-  row.append(buttons);
+  status.append(el('span', undefined, 'dot off'), el('span', '浏览器未启动'));
+  const actions = el('div', undefined, 'actions');
+  const startBtn = el('button', '启动登录浏览器', 'primary');
+  startBtn.type = 'button';
+  const stopBtn = el('button', '关闭浏览器');
+  stopBtn.type = 'button';
+  stopBtn.hidden = true;
+  actions.append(startBtn, stopBtn);
+  row.append(status, actions);
   box.append(row);
 
+  const view = el('div', undefined, 'loginView');
+  view.hidden = true;
+  const img = el('img');
+  img.alt = '容器内豆包登录页';
+  img.className = 'loginShot';
+  view.append(img);
   const hint = el('p', undefined, 'fine');
   hint.hidden = true;
-  box.append(hint);
+  box.append(view, hint);
 
-  const renderStatus = (st) => {
-    status.replaceChildren();
-    if (!st.configured) {
-      status.append(el('span', undefined, 'dot off'), el('span', '未配置调试浏览器'));
-      importBtn.disabled = true;
-      hint.hidden = false;
-      hint.replaceChildren();
-      hint.append(
-        el('span', '在 .env 里设置 '),
-        el('code', 'DOUBAO_CDP_URL=http://127.0.0.1:9222'),
-        el('span', ' 后重启服务，然后用调试端口启动 Chrome/Edge 并登录豆包。命令见 README「风控与 CDP」。'),
-      );
-      return;
-    }
-    if (!st.ok) {
-      status.append(el('span', undefined, 'dot off'), el('span', '连不上 ' + st.endpoint));
-      importBtn.disabled = true;
-      hint.hidden = false;
-      hint.textContent = st.message || '请确认调试端口已开启，且容器能访问宿主机。';
-      return;
-    }
-    if (st.has_login) {
-      status.append(el('span', undefined, 'dot'), el('span', '已登录豆包 · ' + (st.cookie_count || 0) + ' 条 Cookie'));
-      importBtn.disabled = false;
-      hint.hidden = true;
-      return;
-    }
-    status.append(el('span', undefined, 'dot warn'), el('span', '浏览器已连接，但还没登录豆包'));
-    importBtn.disabled = true;
-    hint.hidden = false;
-    hint.textContent = st.message || '请在调试浏览器窗口里打开 www.doubao.com 并登录，然后点「重新检测」。';
-  };
+  const actionsRow = el('div', undefined, 'actions loginActions');
+  actionsRow.hidden = true;
+  const typeField = el('input');
+  typeField.placeholder = '选中输入框后在这里输入文字，回车提交';
+  typeField.className = 'loginTypeInput';
+  const typeBtn = el('button', '输入');
+  typeBtn.type = 'button';
+  const enterBtn = el('button', '回车');
+  enterBtn.type = 'button';
+  const backBtn = el('button', '回退');
+  backBtn.type = 'button';
+  const importBtn = el('button', '我已登录，导入账号', 'primary');
+  importBtn.type = 'button';
+  importBtn.disabled = true;
+  actionsRow.append(typeField, typeBtn, enterBtn, backBtn, importBtn);
+  box.append(actionsRow);
 
-  const check = () =>
+  const sendInput = (payload) =>
     action(async () => {
-      refreshBtn.disabled = true;
-      renderStatus({ configured: true, ok: false, endpoint: '…', message: '检测中…' });
-      try {
-        const st = await api('cdp/status');
-        renderStatus(st);
-      } finally {
-        refreshBtn.disabled = false;
-      }
+      await api('login-browser/input', payload);
+      // One immediate frame so the operator sees the effect of their own action.
+      await step();
     });
 
-  refreshBtn.onclick = check;
+  typeBtn.onclick = () => {
+    const text = typeField.value;
+    if (!text) return;
+    typeField.value = '';
+    sendInput({ action: 'type', text });
+  };
+  typeField.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      typeBtn.click();
+    }
+  };
+  enterBtn.onclick = () => sendInput({ action: 'key', key: 'Enter' });
+  backBtn.onclick = () => sendInput({ action: 'key', key: 'Backspace' });
+
   importBtn.onclick = () =>
     action(async () => {
       importBtn.disabled = true;
       try {
-        const r = await api('cdp/import', {});
+        const r = await api('login-browser/import', {});
+        stopLoginBrowserPolling();
         await refresh();
         if (r.check && r.check.ok) {
-          notice('已从浏览器导入账号「' + (r.check.nickname || '未命名') + '」，' + (r.cookie_count || 0) + ' 条 Cookie');
+          notice('已导入账号「' + (r.check.nickname || '未命名') + '」，' + (r.cookie_count || 0) + ' 条 Cookie');
         } else {
-          notice('已保存，但登录态验证未通过：' + (r.check?.error || '未知原因'), true);
+          notice('已保存，但账号验证未通过：' + (r.check?.error || '未知原因'), true);
         }
       } finally {
         importBtn.disabled = false;
       }
     });
 
-  // Poll once on mount; the status is inherently about the operator's browser.
-  Promise.resolve().then(() => check());
+  // Clicking the screenshot maps straight onto CSS pixels of the emulated viewport.
+  img.onclick = (e) => {
+    const rect = img.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * Number(img.dataset.w || 1280);
+    const y = ((e.clientY - rect.top) / rect.height) * Number(img.dataset.h || 860);
+    sendInput({ action: 'click', x: Math.round(x), y: Math.round(y) });
+  };
+
+  const setStatus = (state, text) => {
+    status.replaceChildren();
+    status.append(el('span', undefined, 'dot' + (state === 'on' ? '' : state === 'warn' ? ' warn' : ' off')), el('span', text));
+  };
+
+  async function step() {
+    stopLoginBrowserPolling();
+    try {
+      const f = await api('login-browser/frame');
+      if (!f.running) {
+        view.hidden = true;
+        actionsRow.hidden = true;
+        stopBtn.hidden = true;
+        importBtn.disabled = true;
+        setStatus('off', '浏览器未启动');
+        startBtn.disabled = false;
+        return;
+      }
+      startBtn.disabled = true;
+      stopBtn.hidden = false;
+      view.hidden = !f.image;
+      actionsRow.hidden = false;
+      stopBtn.hidden = false;
+      if (f.image) {
+        img.src = f.image;
+        img.dataset.w = f.width || 1280;
+        img.dataset.h = f.height || 860;
+      }
+      importBtn.disabled = !f.logged_in;
+      if (f.logged_in) {
+        setStatus('on', '已检测到登录（' + (f.cookie_count || 0) + ' 条 Cookie）· 点「导入账号」完成');
+      } else {
+        setStatus('warn', '等待登录 · ' + (f.title || '豆包'));
+      }
+      if (f.error) {
+        hint.hidden = false;
+        hint.textContent = f.error;
+      } else {
+        hint.hidden = true;
+      }
+      // Keep polling while the view is on screen so the QR code stays usable.
+      loginBrowserTimer = setTimeout(step, f.logged_in ? 4000 : 1500);
+    } catch (error) {
+      setStatus('off', '连接中断：' + error.message);
+      loginBrowserTimer = setTimeout(step, 4000);
+    }
+  }
+
+  startBtn.onclick = () =>
+    action(async () => {
+      startBtn.disabled = true;
+      setStatus('warn', '正在启动容器内浏览器…');
+      try {
+        await api('login-browser/start', {});
+        await step();
+      } catch (error) {
+        setStatus('off', '启动失败');
+        hint.hidden = false;
+        hint.textContent = error.message;
+      } finally {
+        startBtn.disabled = false;
+      }
+    });
+
+  stopBtn.onclick = () =>
+    action(async () => {
+      stopLoginBrowserPolling();
+      await api('login-browser/stop', {});
+      view.hidden = true;
+      actionsRow.hidden = true;
+      setStatus('off', '浏览器已关闭');
+      startBtn.disabled = false;
+      stopBtn.hidden = true;
+    });
+
+  // Resume polling if this panel is re-rendered while a browser is running.
+  Promise.resolve().then(async () => {
+    try {
+      const f = await api('login-browser/frame');
+      if (f.running) await step();
+    } catch (error) {
+      /* not logged in yet */
+    }
+    // Never leave a timer attached to a detached DOM node.
+    if (loginBrowserTimer && !document.body.contains(img)) stopLoginBrowserPolling();
+  });
+
   return box;
 }
 

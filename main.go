@@ -48,6 +48,11 @@ type App struct {
 	adminSessions map[string]time.Time
 	requests      chan struct{}
 	loginGate     chan struct{}
+
+	// loginMu guards the in-container login browser, which is a heavyweight
+	// resource that must never be started twice.
+	loginMu sync.Mutex
+	login   *browserSession
 }
 
 func newApp(cfg Config) (*App, error) {
