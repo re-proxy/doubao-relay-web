@@ -104,20 +104,63 @@ RELAY_ADMIN_PASSWORD=... RELAY_MASTER_KEY=... ./relay
 
 ## 添加账号
 
-管理页「账号」页 →「添加账号」→ 粘贴浏览器里的整段 Cookie。
+### 推荐：从浏览器导入（一键）
 
-**必须贴整段，不能只贴 sessionid。** 豆包会校验浏览器指纹；只有 sessionid 时更容易触发 `710022004`（shark 风控）。
+不需要翻 DevTools。中继直接读取你**已登录豆包**的 Chrome/Edge，拿到完整 Cookie。
 
-获取方式：
+**1. 用调试端口启动浏览器**（先关掉所有 Chrome/Edge 窗口）：
+
+```sh
+# macOS
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 --user-data-dir=/tmp/doubao-cdp \
+  https://www.doubao.com/chat/
+
+# Windows PowerShell
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:TEMP\doubao-cdp" "https://www.doubao.com/chat/"
+```
+
+**2. 在打开的窗口里登录豆包**，停在对话页。
+
+**3. 配置中继**，在 `.env` 写入调试端口并重启：
+
+```env
+DOUBAO_CDP_URL=http://127.0.0.1:9222
+```
+
+> 容器部署时容器访问不到宿主机的 `127.0.0.1`，要写
+> `DOUBAO_CDP_URL=http://host.docker.internal:9222`（macOS/Windows 默认可用），
+> Linux 需在 compose 里加 `extra_hosts: ["host.docker.internal:host-gateway"]`。
+> 最省事的做法是用原生二进制跑在本机，见「不用 Docker」。
+
+**4. 管理页「账号」→「从浏览器导入」**。中继会显示检测结果：
+
+| 面板显示 | 含义 |
+| --- | --- |
+| 已登录豆包 · N 条 Cookie | 可以导入，点按钮即可 |
+| 浏览器已连接，但还没登录豆包 | 去那个窗口登录，再点「重新检测」 |
+| 连不上 http://… | 端口没开、已关窗口，或容器够不到宿主机 |
+| 未配置调试浏览器 | `.env` 里没有 `DOUBAO_CDP_URL` |
+
+导入时会调用只读的账号信息接口验证登录态并读取昵称，**不消耗额度**。同一个登录重复导入会**更新**原账号而不是新增一行。
+
+### 备用：手动粘贴 Cookie
+
+只在无法使用调试浏览器时用。「添加账号」里展开「手动粘贴 Cookie（备用）」：
 
 1. 浏览器登录 <https://www.doubao.com/chat/>；
-2. 打开开发者工具 → **Application（应用）** → **Cookies** → `https://www.doubao.com`；
+2. 开发者工具 → **Application** → **Cookies** → `https://www.doubao.com`；
 3. 复制包含 `sessionid`、`sessionid_ss`、`ttwid`、`passport_csrf_token` 的整段；
-4. 粘贴到「添加账号」，点「验证并保存」。
+4. 粘贴后点「验证并保存」。
 
-保存时中继会调用只读的 `/passport/account/info/v2` 验证登录态并读取昵称与账号 ID，**不会发送生成请求、不消耗额度**。同一个登录态重复导入会**更新**原账号，而不是新增一行。
+**必须贴整段，不能只贴 sessionid。** 豆包会校验浏览器指纹，只有 sessionid 时更容易触发 `710022004`。
 
-保存后账号卡片会显示 Cookie 条数：少于 4 条会提示「只包含部分 Cookie」。额度耗尽或登录态失效的账号会被标记并按调度规则兜底；点「验证登录态」可以清除标记。
+### 登录态失效怎么办
+
+账号卡片会显示「登录态失效」并标红。豆包的账号信息接口用 `error_code: 13` 表示会话过期，中继会把它和「网络问题」区分开：
+
+- **登录态失效**：回到调试浏览器重新登录，再点「从浏览器导入」覆盖原账号。
+- **上游超时/连不上**：网络问题，重试即可，不用重新登录。
 
 ---
 
@@ -235,28 +278,14 @@ curl http://192.168.1.10:8317/v1/videos/generations \
 
 ## 风控与 CDP
 
-豆包对「非浏览器」请求打分很低，典型症状是 `710022004` 或 `shark_admin`。参考项目的主要结论是：**让请求从已登录的 Chrome/Edge 页面里发出**比在 Node 里拼 HTTP 效果好得多。
+豆包对「非浏览器」请求打分很低，典型症状是 `710022004` 或 `shark_admin`。参考项目的主要结论是：**让请求带上真实浏览器会话**比在服务端拼 HTTP 效果好得多。
 
-本项目的 HTTP 链路已按浏览器行为构造（19 位设备号、`samantha_web=1`、CSRF 头、浏览器 UA 与 `agw-js-conv`），并会带上完整 Cookie。若仍频繁遇到风控：
+`DOUBAO_CDP_URL` 在本项目里承担**两件事**：
 
-1. 用调试端口启动浏览器并登录豆包：
+1. **登录**（已实现）：从调试浏览器一键读取完整 Cookie，见上一节。
+2. **调用**：HTTP 链路已按浏览器行为构造（19 位设备号、`samantha_web=1`、CSRF 头、浏览器 UA 与 `agw-js-conv`），并携带完整 Cookie。
 
-   ```sh
-   # macOS
-   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-     --remote-debugging-port=9222 --user-data-dir=/tmp/doubao-cdp \
-     https://www.doubao.com/chat/
-   ```
-
-2. 让容器能访问宿主机该端口，在 `.env` 写入：
-
-   ```env
-   DOUBAO_CDP_URL=http://host.docker.internal:9222
-   ```
-
-3. 重启服务。管理页侧栏会显示「CDP 调试浏览器已启用」。
-
-> **状态说明：** `DOUBAO_CDP_URL` 目前**只参与状态展示，尚未驱动上游调用**——本项目没有内置 CDP 传输层。要让调用真正走页面内 `fetch`，仍需参考项目的 Playwright 实现。这一项在下面的「已知限制」里同样列出，不要在排障时把它当成已生效的修复。
+> **状态说明：** 调用仍然走服务端 HTTP，**没有**在页面内 `fetch` 的 CDP 传输层。若在完整登录态下仍频繁触发 shark，需要补这一层——参考项目的 Playwright 实现是现成参考。不要把「配了 CDP」理解成「请求已经从浏览器发出」。
 
 ---
 
@@ -276,8 +305,8 @@ curl http://192.168.1.10:8317/v1/videos/generations \
 
 这一节只写当前真实状态，不承诺未验证的能力。
 
-- **未用真实账号跑通全链路。** 本仓库的协议实现来自参考项目的源码与实测结论，自动化测试全部使用本地假上游（见下一节）。用你自己的账号验证前，请先只跑一次「试生成」确认链路。
-- **CDP 不是传输层。** 见上一节说明：`DOUBAO_CDP_URL` 目前只影响界面显示。
+- **未用真实账号跑通全链路。** 本仓库的协议实现来自参考项目的源码与实测结论，自动化测试全部使用本地假上游（见下一节）。**从浏览器导入**这条路径已用 DevTools 协议夹具验证过连接、读 Cookie 与去重导入，但没有对真实的已登录豆包浏览器操作过；账号信息接口的重定向与 `error_code: 13` 语义是对真实 `www.doubao.com` 探测确认的。
+- **CDP 只用于登录，不用于调用。** `DOUBAO_CDP_URL` 已能一键导入 Cookie，但上游请求仍走服务端 HTTP，没有页面内 `fetch` 传输层。
 - **参考图依赖豆包 ImageX。** 上传链路（`prepare_upload` → `ApplyImageUpload` → TOS → `CommitImageUpload`）按参考项目实现，但没有对它做过真实调用验证；失败时该张参考图会被静默跳过（与参考项目一致）。
 - **参考图不做回放。** 中继不保存你上传的参考图，管理页也无法回看。
 - **视频可能超时。** 长任务在上游排队超过 `RELAY_VIDEO_TIMEOUT_SEC` 会返回失败，需要到豆包网页端取片。

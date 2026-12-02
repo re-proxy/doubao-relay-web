@@ -599,10 +599,18 @@ function cookiePanel() {
   const info = el('div');
   info.append(
     el('h2', '添加账号'),
-    el('p', '粘贴浏览器里的整段 Cookie。中继只用它调用你自己的豆包网页额度，凭据以 AES-GCM 加密保存在服务端，不会回显。', 'panelHint'),
+    el('p', '推荐用「从浏览器导入」：中继直接读取你已登录豆包的 Chrome/Edge，不用手动翻 DevTools 找 Cookie。凭据以 AES-GCM 加密保存，不会回显。', 'panelHint'),
   );
   head.append(info);
   box.append(head);
+  box.append(cdpPanel());
+
+  const details = el('details', undefined, 'manualPanel');
+  const summary = el('summary', '手动粘贴 Cookie（备用）');
+  details.append(summary);
+  details.append(
+    el('p', '只在无法使用调试浏览器时才用它。只有 sessionid 时豆包会判定为异常客户端，更容易触发 shark 风控。', 'fine'),
+  );
 
   const form = el('form', undefined, 'form');
   const labelCookie = el('label', '完整 Cookie');
@@ -642,10 +650,97 @@ function cookiePanel() {
       }
     });
   };
-  box.append(form);
-  box.append(
-    el('p', '只要身上有 sessionid 不够用：豆包会校验浏览器指纹，缺少 ttwid 等 Cookie 时更容易触发 shark 风控。', 'fine'),
-  );
+  details.append(form);
+  box.append(details);
+  return box;
+}
+
+/* 浏览器导入：读取已登录豆包的调试浏览器 Cookie */
+function cdpPanel() {
+  const box = el('div', undefined, 'cdpPanel');
+  const row = el('div', undefined, 'cdpRow');
+  const status = el('div', undefined, 'cdpStatus');
+  status.append(el('span', undefined, 'spinner'), el('span', '正在检查调试浏览器…'));
+  row.append(status);
+
+  const buttons = el('div', undefined, 'actions');
+  const importBtn = el('button', '从浏览器导入', 'primary');
+  importBtn.type = 'button';
+  importBtn.disabled = true;
+  const refreshBtn = el('button', '重新检测');
+  refreshBtn.type = 'button';
+  buttons.append(importBtn, refreshBtn);
+  row.append(buttons);
+  box.append(row);
+
+  const hint = el('p', undefined, 'fine');
+  hint.hidden = true;
+  box.append(hint);
+
+  const renderStatus = (st) => {
+    status.replaceChildren();
+    if (!st.configured) {
+      status.append(el('span', undefined, 'dot off'), el('span', '未配置调试浏览器'));
+      importBtn.disabled = true;
+      hint.hidden = false;
+      hint.replaceChildren();
+      hint.append(
+        el('span', '在 .env 里设置 '),
+        el('code', 'DOUBAO_CDP_URL=http://127.0.0.1:9222'),
+        el('span', ' 后重启服务，然后用调试端口启动 Chrome/Edge 并登录豆包。命令见 README「风控与 CDP」。'),
+      );
+      return;
+    }
+    if (!st.ok) {
+      status.append(el('span', undefined, 'dot off'), el('span', '连不上 ' + st.endpoint));
+      importBtn.disabled = true;
+      hint.hidden = false;
+      hint.textContent = st.message || '请确认调试端口已开启，且容器能访问宿主机。';
+      return;
+    }
+    if (st.has_login) {
+      status.append(el('span', undefined, 'dot'), el('span', '已登录豆包 · ' + (st.cookie_count || 0) + ' 条 Cookie'));
+      importBtn.disabled = false;
+      hint.hidden = true;
+      return;
+    }
+    status.append(el('span', undefined, 'dot warn'), el('span', '浏览器已连接，但还没登录豆包'));
+    importBtn.disabled = true;
+    hint.hidden = false;
+    hint.textContent = st.message || '请在调试浏览器窗口里打开 www.doubao.com 并登录，然后点「重新检测」。';
+  };
+
+  const check = () =>
+    action(async () => {
+      refreshBtn.disabled = true;
+      renderStatus({ configured: true, ok: false, endpoint: '…', message: '检测中…' });
+      try {
+        const st = await api('cdp/status');
+        renderStatus(st);
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    });
+
+  refreshBtn.onclick = check;
+  importBtn.onclick = () =>
+    action(async () => {
+      importBtn.disabled = true;
+      try {
+        const r = await api('cdp/import', {});
+        await refresh();
+        if (r.check && r.check.ok) {
+          notice('已从浏览器导入账号「' + (r.check.nickname || '未命名') + '」，' + (r.cookie_count || 0) + ' 条 Cookie');
+        } else {
+          notice('已保存，但登录态验证未通过：' + (r.check?.error || '未知原因'), true);
+        }
+      } finally {
+        importBtn.disabled = false;
+      }
+    });
+
+  // Poll once on mount; the status is inherently about the operator's browser.
+  Promise.resolve().then(() => check());
   return box;
 }
 

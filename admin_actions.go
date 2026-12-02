@@ -72,23 +72,85 @@ func (a *App) adminImportCookie(w http.ResponseWriter, r *http.Request) {
 		failWithMessage(w, 400, "incomplete_cookie", "invalid_request", "缺少完整 Cookie：除 sessionid 外还需要 ttwid、passport_csrf_token 等")
 		return
 	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	info := a.client.probeAccount(ctx, cookieHeader)
+	a.saveCredential(ctx, w, credentialInput{
+		SessionID: sessionID, CookieHeader: cookieHeader, Name: body.Name, Source: "cookie",
+	})
+}
 
-	name := strings.TrimSpace(body.Name)
+// adminImportFromBrowser pulls the live cookie jar out of a Chrome/Edge that is
+// already signed in to Doubao. This is the intended login path: the operator
+// clicks one button instead of mining DevTools.
+func (a *App) adminImportFromBrowser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name     string `json:"name"`
+		Endpoint string `json:"endpoint"`
+	}
+	// An empty body is valid: the endpoint comes from configuration.
+	_ = decode(w, r, &body)
+
+	endpoint := firstNonEmpty(strings.TrimSpace(body.Endpoint), a.cfg.CdpURL)
+	if endpoint == "" {
+		failWithMessage(w, 400, "cdp_not_configured", "invalid_request",
+			"还没有配置调试浏览器：请在 .env 设置 DOUBAO_CDP_URL，例如 http://127.0.0.1:9222")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+
+	cookies, targetURL, e := readDoubaoCookies(ctx, endpoint)
+	if e != nil {
+		failWithMessage(w, 502, "cdp_read_failed", "upstream_error", errText(e))
+		return
+	}
+	sessionID := cookieSessionID(cookies)
+	if sessionID == "" {
+		failWithMessage(w, 400, "no_session_cookie", "invalid_request",
+			"调试浏览器里没有 sessionid：请先在 "+firstNonEmpty(targetURL, "豆包页面")+" 登录豆包")
+		return
+	}
+	cookieHeader := cookieHeaderFrom(cookies)
+	if countCookies(cookieHeader) < 2 {
+		failWithMessage(w, 400, "incomplete_cookie", "invalid_request", "读到的 Cookie 太少，请确认调试浏览器已完整登录豆包")
+		return
+	}
+	a.saveCredential(ctx, w, credentialInput{
+		SessionID:    sessionID,
+		CookieHeader: cookieHeader,
+		Name:         body.Name,
+		Source:       "cdp",
+		TargetURL:    targetURL,
+	})
+}
+
+// credentialInput is one validated login to persist.
+type credentialInput struct {
+	SessionID    string
+	CookieHeader string
+	Name         string
+	Source       string
+	TargetURL    string
+}
+
+// saveCredential probes a login and stores it, updating the existing row when the
+// same login is imported again. Both the manual paste and the browser import end
+// here so they cannot drift apart.
+func (a *App) saveCredential(ctx context.Context, w http.ResponseWriter, in credentialInput) {
+	info := a.client.probeAccount(ctx, in.CookieHeader)
+
+	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		name = firstNonEmpty(info.Nickname, "豆包 "+tail(sessionID, 6))
+		name = firstNonEmpty(info.Nickname, "豆包 "+tail(in.SessionID, 6))
 	}
 	now := nowUnix()
 
-	// Re-importing the same login refreshes its cookies instead of adding a
-	// duplicate row, which is what an operator expects after a re-login.
-	if existing, ok := a.store.findBySession(sessionID); ok {
-		existing.CookieHeader = cookieHeader
+	if existing, ok := a.store.findBySession(in.SessionID); ok {
+		existing.CookieHeader = in.CookieHeader
 		existing.Name = name
 		existing.Updated = now
+		existing.Source = in.Source
 		existing.Check = checkRecord(info)
 		if info.OK {
 			existing.UserID = info.UserID
@@ -100,7 +162,7 @@ func (a *App) adminImportCookie(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.clearCooldown(existing.ID)
-		writeJSON(w, 200, M{"ok": true, "id": existing.ID, "replaced": true, "check": info})
+		writeJSON(w, 200, M{"ok": true, "id": existing.ID, "replaced": true, "check": info, "cookie_count": countCookies(in.CookieHeader)})
 		return
 	}
 
@@ -108,11 +170,11 @@ func (a *App) adminImportCookie(w http.ResponseWriter, r *http.Request) {
 		ID:           randomID(),
 		Name:         name,
 		Enabled:      true,
-		SessionID:    sessionID,
-		CookieHeader: cookieHeader,
+		SessionID:    in.SessionID,
+		CookieHeader: in.CookieHeader,
 		UserID:       info.UserID,
 		Nickname:     info.Nickname,
-		Source:       "cookie",
+		Source:       in.Source,
 		Created:      now,
 		Updated:      now,
 		Check:        checkRecord(info),
@@ -121,7 +183,7 @@ func (a *App) adminImportCookie(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "storage_write_failed")
 		return
 	}
-	writeJSON(w, 200, M{"ok": true, "id": acc.ID, "check": info})
+	writeJSON(w, 200, M{"ok": true, "id": acc.ID, "check": info, "cookie_count": countCookies(in.CookieHeader)})
 }
 
 func checkRecord(info AccountInfo) M {

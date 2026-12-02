@@ -12,6 +12,10 @@ services:
       TZ: "${TZ:-Asia/Shanghai}"
     volumes:
       - relay-data:/data
+    # 「从浏览器导入」需要容器能访问宿主机的调试端口。macOS/Windows 下
+    # host.docker.internal 已存在；Linux 靠这条映射补上。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     read_only: true
     tmpfs:

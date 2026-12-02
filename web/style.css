@@ -207,3 +207,15 @@ td code{font-size:11.5px}
   main{padding:24px 18px 0}
   .service{display:none}
 }
+
+/* 浏览器导入账号 */
+.cdpPanel{margin-top:16px;padding:16px;border:1px solid #2c3a4b;border-radius:10px;background:#0c1620}
+.cdpRow{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.cdpStatus{display:flex;align-items:center;gap:9px;font-size:12.5px;color:#c2d2e4;min-width:0}
+.cdpStatus .dot.warn{background:var(--warn);box-shadow:0 0 0 3px #ffcf7a21}
+.cdpStatus .dot.off{background:#4a5768;box-shadow:none}
+.manualPanel{margin-top:18px;padding-top:16px;border-top:1px solid var(--line-soft)}
+.manualPanel summary{cursor:pointer;font-size:12.5px;color:#9fb0c3}
+.manualPanel summary:hover{color:var(--text)}
+.manualPanel[open] summary{margin-bottom:6px}
+.manualPanel form{margin-top:12px}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -98,6 +99,12 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		a.adminState(w)
 	case r.URL.Path == "/admin/session" && r.Method == "POST":
 		a.adminImportCookie(w, r)
+	case r.URL.Path == "/admin/cdp/status" && r.Method == "GET":
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		writeJSON(w, 200, a.client.probeCDP(ctx, a.cfg.CdpURL))
+	case r.URL.Path == "/admin/cdp/import" && r.Method == "POST":
+		a.adminImportFromBrowser(w, r)
 	case r.URL.Path == "/admin/account" && r.Method == "POST":
 		a.adminAccount(w, r)
 	case r.URL.Path == "/admin/account/check" && r.Method == "POST":
@@ -179,6 +186,7 @@ func (a *App) adminState(w http.ResponseWriter) {
 		"in_flight":       a.inflight(),
 		"max_concurrent":  a.cfg.Concurrency,
 		"cdp_enabled":     a.cfg.CdpURL != "",
+		"cdp_endpoint":    a.cfg.CdpURL,
 		"version":         a.cfg.Version,
 		"queue_wait_ms":   a.cfg.QueueWait.Milliseconds(),
 		"image_timeout_s": int(a.cfg.ImageTimeout.Seconds()),

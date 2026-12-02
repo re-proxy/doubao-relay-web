@@ -91,14 +91,26 @@ func loadConfig() Config {
 	}
 }
 
-// newHTTPClient builds the transport used for every upstream call. No redirect
-// following: Doubao answers login redirects with a 302 to the passport host,
-// which must surface as an auth failure instead of being silently rewritten.
+// newHTTPClient builds the transport used for every upstream call.
+//
+// Redirects are followed only when they stay on the same host and scheme. Doubao
+// answers several endpoints (notably /passport/account/info/v2) with a 307 to the
+// trailing-slash form of the same path; treating that as an auth failure made
+// every credential probe fail while the credentials were fine. Cross-host
+// redirects still surface as failures, because those are the login redirects that
+// genuinely mean the session is gone.
 func newHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 4 {
+				return http.ErrUseLastResponse
+			}
+			first := via[0]
+			if req.URL.Host != first.URL.Host || req.URL.Scheme != first.URL.Scheme {
+				return http.ErrUseLastResponse
+			}
+			return nil
 		},
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,

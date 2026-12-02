@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -987,5 +988,131 @@ func TestKeygenOutputShape(t *testing.T) {
 	}
 	if strings.ContainsAny(key, "\r\n ") {
 		t.Fatalf("keygen output has whitespace: %q", key)
+	}
+}
+
+// ---------- 登录态校验 ----------
+
+// Doubao 307-redirects /passport/account/info/v2 to its trailing-slash form, and
+// a redirect was previously treated as an auth failure. The probe now asks for the
+// slash form directly, so there is no redirect in the happy path at all.
+func TestProbeAccountRequestsTrailingSlashPath(t *testing.T) {
+	var gotPath string
+	var gotQuery string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/passport/account/info/v2/", func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		_ = json.NewEncoder(w).Encode(M{
+			"data":    M{"user_id": "9876543210", "screen_name": "豆包用户", "avatar_url": "https://x/a.png"},
+			"message": "success",
+		})
+	})
+	// Any request to the bare path would be a regression: the relay must not rely
+	// on the redirect at all.
+	mux.HandleFunc("/passport/account/info/v2", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("probe used the bare path and would depend on a redirect: %s", r.URL.Path)
+		w.WriteHeader(307)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	u := newUpstream(Config{Upstream: srv.URL, Timeout: 10 * time.Second})
+	info := u.probeAccount(context.Background(), "sessionid=abc; ttwid=t")
+	if !info.OK {
+		t.Fatalf("probe failed: %+v", info)
+	}
+	if gotPath != "/passport/account/info/v2/" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if info.UserID != "9876543210" || info.Nickname != "豆包用户" {
+		t.Fatalf("identity = %+v", info)
+	}
+	if !strings.Contains(gotQuery, "account_sdk_source=web") {
+		t.Fatalf("query = %q", gotQuery)
+	}
+	if !strings.Contains(gotQuery, "aid=497858") {
+		t.Fatalf("query lost the browser identifiers: %q", gotQuery)
+	}
+}
+
+// Even if the upstream starts redirecting another endpoint, a same-host redirect
+// must be followed rather than reported as an auth failure.
+func TestHTTPClientFollowsSameHostRedirect(t *testing.T) {
+	var finalHits int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/final/", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/final/", func(w http.ResponseWriter, r *http.Request) {
+		finalHits++
+		if r.Method != "POST" {
+			t.Errorf("307 changed the method to %s", r.Method)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := newHTTPClient(10 * time.Second)
+	resp, e := c.Post(srv.URL+"/start", "application/json", strings.NewReader("{}"))
+	if e != nil {
+		t.Fatalf("post: %v", e)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || finalHits != 1 {
+		t.Fatalf("same-host redirect not followed: status=%d hits=%d", resp.StatusCode, finalHits)
+	}
+}
+
+// An expired session is HTTP 200 with an error envelope, not an HTTP error. It
+// must surface as an explicit expiry so the console says "登录已失效".
+func TestProbeAccountDetectsExpiredSession(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(M{
+			"data":    M{"description": "会话过期，请重新登录", "error_code": 13, "name": "account_info_error", "user_id": 0},
+			"message": "error",
+		})
+	}))
+	defer srv.Close()
+
+	u := newUpstream(Config{Upstream: srv.URL, Timeout: 10 * time.Second})
+	info := u.probeAccount(context.Background(), "sessionid=dead; ttwid=t")
+	if info.OK {
+		t.Fatalf("expired session reported as valid: %+v", info)
+	}
+	if !info.Expired {
+		t.Fatalf("expiry not flagged: %+v", info)
+	}
+	if !strings.Contains(info.Error, "会话过期") {
+		t.Fatalf("error = %q", info.Error)
+	}
+}
+
+// A redirect that leaves the host is the real "session gone" signal and must not
+// be followed.
+func TestProbeAccountRejectsCrossHostRedirect(t *testing.T) {
+	var reached bool
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		_ = json.NewEncoder(w).Encode(M{"data": M{"user_id": "1"}})
+	}))
+	defer evil.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/passport/account/info/v2/", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	u := newUpstream(Config{Upstream: srv.URL, Timeout: 10 * time.Second})
+	info := u.probeAccount(context.Background(), "sessionid=abc; ttwid=t")
+	if info.OK {
+		t.Fatal("cross-host redirect was treated as a valid session")
+	}
+	if !info.Expired {
+		t.Fatalf("cross-host redirect should read as expiry: %+v", info)
+	}
+	if reached {
+		t.Fatal("relay followed a redirect off the upstream host")
 	}
 }

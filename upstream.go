@@ -73,7 +73,18 @@ func newUpstream(cfg Config) *Upstream {
 }
 
 func (u *Upstream) request(ctx context.Context, method, path string, cookie string, body any, timeout time.Duration) (*http.Response, error) {
-	qs := buildQuery().Encode()
+	return u.requestWithQuery(ctx, method, path, cookie, body, nil, timeout)
+}
+
+// requestWithQuery issues one call with extra query parameters appended to the
+// browser-identifying ones. A few endpoints (the passport probe) require their
+// own parameters, and adding them here keeps one header-building path.
+func (u *Upstream) requestWithQuery(ctx context.Context, method, path string, cookie string, body any, extra map[string]string, timeout time.Duration) (*http.Response, error) {
+	q := buildQuery()
+	for k, v := range extra {
+		q.Set(k, v)
+	}
+	qs := q.Encode()
 	target := u.base + path + "?" + qs
 
 	var rdr io.Reader
