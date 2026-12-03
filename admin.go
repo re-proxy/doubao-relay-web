@@ -106,21 +106,16 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/admin/cdp/import" && r.Method == "POST":
 		a.adminImportFromBrowser(w, r)
 
-	// Container login: drive a Chromium that runs inside this process's container
-	// so the operator can scan the Doubao QR code from the console.
-	case r.URL.Path == "/admin/login-browser/start" && r.Method == "POST":
-		a.adminLoginBrowserStart(w, r)
-	case r.URL.Path == "/admin/login-browser/frame" && r.Method == "GET":
-		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-		defer cancel()
-		writeJSON(w, 200, a.browserFrame(ctx))
-	case r.URL.Path == "/admin/login-browser/input" && r.Method == "POST":
-		a.adminLoginBrowserInput(w, r)
-	case r.URL.Path == "/admin/login-browser/import" && r.Method == "POST":
-		a.adminLoginBrowserImport(w, r)
-	case r.URL.Path == "/admin/login-browser/stop" && r.Method == "POST":
-		a.stopLoginBrowser()
-		writeJSON(w, 200, M{"ok": true})
+	// QR login: the relay calls Doubao's passport endpoints itself and renders
+	// the returned PNG, so no browser is needed on either side.
+	case r.URL.Path == "/admin/qr/start" && r.Method == "POST":
+		a.adminQRStart(w, r)
+	case r.URL.Path == "/admin/qr/status" && r.Method == "GET":
+		a.adminQRStatus(w, r)
+	case r.URL.Path == "/admin/qr/import" && r.Method == "POST":
+		a.adminQRImport(w, r)
+	case r.URL.Path == "/admin/qr/stop" && r.Method == "POST":
+		a.adminQRStop(w, r)
 	case r.URL.Path == "/admin/account" && r.Method == "POST":
 		a.adminAccount(w, r)
 	case r.URL.Path == "/admin/account/check" && r.Method == "POST":
@@ -243,70 +238,52 @@ func (a *App) hasAdminSession(r *http.Request) bool {
 	return ok && time.Now().Before(expires)
 }
 
-// ---------- 容器内浏览器登录 ----------
+// ---------- 扫码登录（无需浏览器） ----------
 
-func (a *App) adminLoginBrowserStart(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+func (a *App) adminQRStart(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	sess, e := a.startLoginBrowser(ctx)
+	sess, e := a.startQRLogin(ctx)
 	if e != nil {
-		failWithMessage(w, 503, "browser_start_failed", "upstream_error", errText(e))
+		failWithMessage(w, 503, "qr_start_failed", "upstream_error", errText(e))
 		return
 	}
-	writeJSON(w, 200, M{"ok": true, "width": sess.viewportW, "height": sess.viewportH})
+	writeJSON(w, 200, sess.view())
 }
 
-func (a *App) adminLoginBrowserInput(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Action string  `json:"action"`
-		X      float64 `json:"x"`
-		Y      float64 `json:"y"`
-		Text   string  `json:"text"`
-		Key    string  `json:"key"`
-		URL    string  `json:"url"`
-	}
-	if decode(w, r, &body) != nil {
-		fail(w, 400, "invalid_json")
+func (a *App) adminQRStatus(w http.ResponseWriter, r *http.Request) {
+	sess := a.currentQR()
+	if sess == nil {
+		writeJSON(w, 200, M{"running": false, "status": ""})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	var e error
-	switch body.Action {
-	case "click":
-		e = a.clickAt(ctx, body.X, body.Y)
-	case "type":
-		if len(body.Text) > 512 {
-			failWithMessage(w, 400, "text_too_long", "invalid_request", "一次最多输入 512 个字符")
-			return
-		}
-		e = a.typeText(ctx, body.Text)
-	case "key":
-		e = a.pressKey(ctx, body.Key)
-	case "navigate":
-		e = a.navigate(ctx, body.URL)
-	default:
-		fail(w, 400, "invalid_action")
-		return
+	// A poll failure is reported inside the view rather than as an HTTP error:
+	// the page keeps its last picture and shows the message, which is far less
+	// disruptive than a broken image on a flaky connection.
+	if e := sess.poll(ctx, a.cfg.Upstream); e != nil {
+		sess.mu.Lock()
+		sess.error = errText(e)
+		sess.mu.Unlock()
 	}
-	if e != nil {
-		failWithMessage(w, 502, "browser_input_failed", "upstream_error", errText(e))
-		return
-	}
-	writeJSON(w, 200, M{"ok": true})
+	writeJSON(w, 200, sess.view())
 }
 
-func (a *App) adminLoginBrowserImport(w http.ResponseWriter, r *http.Request) {
+func (a *App) adminQRImport(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name string `json:"name"`
 	}
 	_ = decode(w, r, &body)
-	result, e := a.importFromLoginBrowser(r.Context(), body.Name)
+	result, e := a.importFromQR(r.Context(), body.Name)
 	if e != nil {
 		failWithMessage(w, 400, "import_failed", "invalid_request", errText(e))
 		return
 	}
-	// The browser is single-purpose; reclaim it as soon as the credential is safe.
-	a.stopLoginBrowser()
 	writeJSON(w, 200, result)
+}
+
+func (a *App) adminQRStop(w http.ResponseWriter, r *http.Request) {
+	a.stopQRLogin()
+	writeJSON(w, 200, M{"ok": true})
 }

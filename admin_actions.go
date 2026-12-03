@@ -138,6 +138,18 @@ type credentialInput struct {
 // same login is imported again. Both the manual paste and the browser import end
 // here so they cannot drift apart.
 func (a *App) saveCredential(ctx context.Context, w http.ResponseWriter, in credentialInput) {
+	out, e := a.saveCredentialValue(ctx, in)
+	if e != nil {
+		fail(w, 500, errText(e))
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// saveCredentialValue stores or refreshes the account behind in and reports the
+// outcome as a map. It carries no http.ResponseWriter so that a login flow which
+// is not an HTTP handler (QR import) can reuse the exact same persistence path.
+func (a *App) saveCredentialValue(ctx context.Context, in credentialInput) (M, error) {
 	info := a.client.probeAccount(ctx, in.CookieHeader)
 
 	name := strings.TrimSpace(in.Name)
@@ -158,12 +170,10 @@ func (a *App) saveCredential(ctx context.Context, w http.ResponseWriter, in cred
 			existing.Exhausted, existing.ExhaustReason, existing.ExhaustedAt = false, "", 0
 		}
 		if e := a.store.putAccount(existing); e != nil {
-			fail(w, 500, "storage_write_failed")
-			return
+			return nil, errors.New("写入账号失败")
 		}
 		a.clearCooldown(existing.ID)
-		writeJSON(w, 200, M{"ok": true, "id": existing.ID, "replaced": true, "check": info, "cookie_count": countCookies(in.CookieHeader)})
-		return
+		return M{"ok": true, "id": existing.ID, "replaced": true, "check": info, "cookie_count": countCookies(in.CookieHeader)}, nil
 	}
 
 	acc := Account{
@@ -180,10 +190,9 @@ func (a *App) saveCredential(ctx context.Context, w http.ResponseWriter, in cred
 		Check:        checkRecord(info),
 	}
 	if e := a.store.putAccount(acc); e != nil {
-		fail(w, 500, "storage_write_failed")
-		return
+		return nil, errors.New("写入账号失败")
 	}
-	writeJSON(w, 200, M{"ok": true, "id": acc.ID, "check": info, "cookie_count": countCookies(in.CookieHeader)})
+	return M{"ok": true, "id": acc.ID, "check": info, "cookie_count": countCookies(in.CookieHeader)}, nil
 }
 
 func checkRecord(info AccountInfo) M {

@@ -49,10 +49,10 @@ type App struct {
 	requests      chan struct{}
 	loginGate     chan struct{}
 
-	// loginMu guards the in-container login browser, which is a heavyweight
-	// resource that must never be started twice.
+	// loginMu guards the in-flight QR login. Only one scan can be pending at a
+	// time; a second tab reuses it rather than burning another token.
 	loginMu sync.Mutex
-	login   *browserSession
+	qrLogin *qrLoginSession
 }
 
 func newApp(cfg Config) (*App, error) {

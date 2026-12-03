@@ -8,9 +8,9 @@
 | --- | --- |
 | 主机 | macOS 14（darwin/arm64） |
 | Go | 1.25.3 darwin/arm64（官方发行包，解压到临时目录使用） |
-| 浏览器 | Google Chrome，通过 `playwright-core` 驱动，headless |
+| 浏览器 | Google Chrome，通过 `playwright-core` 驱动，headless（仅用于驱动管理页做前端验证） |
 | Docker | 通过 **colima** 启动 daemon（Server 29.5.2 linux/arm64），镜像已真实构建并运行 |
-| 镜像体积 | 1.23GB → **884MB**（删掉 headless 用不到的 Mesa/LLVM/DRI 后实测仍能正常渲染豆包） |
+| 镜像体积 | **26.4MB**（纯 Go 二进制 + ca-certificates + tzdata，无浏览器） |
 
 ## 已执行并通过
 
@@ -18,14 +18,14 @@
 | --- | --- |
 | `gofmt -l .` | 无输出（全部已格式化） |
 | `go vet ./...` | 通过 |
-| `go test -race ./...` | **42 项全部通过，无数据竞争** |
+| `go test -race ./...` | **43 项全部通过，无数据竞争** |
 | `node --check web/app.js` | 通过 |
 | `node --check web/auto-refresh.js` | 通过 |
 | 交叉编译 | `darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`、`windows/amd64` 均构建成功（`CGO_ENABLED=0`） |
 | `go:embed` 资源 | 二进制内确认包含 `web/app.js`、`web/style.css` 等前端内容 |
 | `compose.yaml` / `publish.yml` | 用 YAML 解析器读取通过，服务、端口映射、卷、环境变量键均符合预期 |
 
-## 42 项测试
+## 43 项测试
 
 1. `TestEncryptedPersistence`：AES-GCM 恢复；明文凭据不出现在 `state.enc`；错误主密钥与篡改文件均失败关闭。
 2. `TestAccountLifecycle`：重命名、置顶、上下移、耗尽恢复、启停、删除。
@@ -56,96 +56,87 @@
 27. `TestCDPImportReadsCookieJar`：真实 WebSocket 握手 + `Storage.getCookies`，只保留 doubao 域。
 28. `TestCDPFallsBackToNetworkCookies`：`Storage` 失败时回退 `Network.getCookies`。
 29. `TestProbeCDPStates` / `TestProbeCDPReportsLogin`：未配置/连不上/未登录/已登录四态。
-30. `TestCookieSessionIDDetection`：sessionid 提取与空值处理。
-31. `TestCookieHeaderFromRequiresUsableJar`：Cookie 条数统计与头部拼接。
-32. `TestLoginKeyCodeMapping`：Enter/Backspace/Tab 的 DevTools 键码。
-33. `TestBrowserFrameWithoutSession`：无会话时如实返回未运行。
-34. `TestBrowserInputWithoutSession`：点击/输入/按键/导入在无会话时报错而非崩溃。
-35. `TestBrowserNavigateRejectsNonHTTPS`：只允许 https 导航。
-36. `TestResolveBrowserBinaryHonoursOverride`：`RELAY_BROWSER_BIN` 优先。
-37. `TestLoginSessionIdleTimeoutConstant`：空闲超时与视口下限。
-38. `TestImportRejectsThinJar`：无登录态时导入明确失败。
-39. `TestBrowserStatusJSONShape`：帧接口字段名契约。
-40. `TestStopLoginBrowserIsIdempotent`：重复停止不 panic。
-41. `TestLoginProfileUnderDataDir`：登录 profile 落在数据卷内。
-42. （含既有 22 项）
+30. `TestQRLoginParsesRealPayload`：解码线上录制的 `get_qrcode` 响应；图片是合法 PNG data URI。
+31. `TestQRLoginExposesNoToken`：管理页拿到的状态里**不含**二维码 token。
+32. `TestQRLoginPollsThroughScannedToConfirmed`：`new` → `scanned` → `confirmed` 三态推进；确认后跟随 `redirect_url` 取到 `sessionid` 等 ≥2 条 Cookie。
+33. `TestQRLoginPollPresentsCSRFToken`：连续轮询 3 次，图片**不换**（`get_qrcode` 只被调 1 次）——漏掉 CSRF 头就会挂这条。
+34. `TestQRLoginCSTokenFallsBackToDefaultCookie`：只有 `passport_csrf_token_default` 时也能取到。
+35. `TestQRLoginRotatesOnExpiredToken`：上游返回 2035 时不报错，自动换一张新码。
+36. `TestQRLoginRotatesOnAgeingOutInsideTTL`：超过本地 TTL 时直接换码，不再白跑一次轮询。
+37. `TestQRLoginReportsUpstreamFailure`：上游拒绝时把上游原因（如「非法应用」）带出来。
+38. `TestQRLoginImportRequiresConfirmation`：未确认扫码就导入会被拒绝。
+39. `TestQRLoginSessionIdleExpires`：放弃的登录会话会被回收。
+40. `TestSessionIDFromHeader`：从 Cookie 头里提取 sessionid，缺省返回空。
+41. `TestSetBrowserHeadersMatchPassportExpectations`：passport 需要的 Referer/Origin/UA 齐全。
+42. `TestDecodeQRImageRejectsNonDataURI`：非 data URI 明确报错，编码往返正确。
+43. `TestCDPImportReadsCookieJar` 等 4 项：`DOUBAO_CDP_URL` 可选路径的 CDP 行为保持可用。
 
-## Docker 默认部署下的登录重做
+## 登录重做：从容器内浏览器到纯接口扫码
 
-默认部署形态是 Docker，容器没有显示器，也连不到宿主机的浏览器调试端口。第一次实现把「手动复制 Cookie」当主路径，这个方向在 Docker 下不成立，已整体重做。
+这一节记录登录方案的两次返工，以及为什么最后停在「不跑浏览器」。
 
-### 先确认容器方案的物理约束（实测）
+### 第一版：手动复制 Cookie（已废弃）
+
+默认部署是 Docker，第一次实现把「打开 DevTools 复制 Cookie」当主路径。这个方向在容器场景下等于要求运维在本地装浏览器、翻开发者工具，不可接受。
+
+### 第二版：容器内 Chromium + 画面投屏（已废弃）
+
+改成在容器里跑 headless Chromium，把画面投到管理页，点画面里的「扫码登录」。功能上是成立的：
 
 | 检查 | 结果 |
 | --- | --- |
-| 宿主 Chrome 调试端口从容器访问 | 通，但 **HTTP 500**——DevTools 拒绝非 `localhost` 的 `Host` 头；改写 Host 后才返回 200 |
-| Alpine 仓库有 Chromium | 有，`Chromium 142.0.7444.59` |
+| Alpine 仓库有 Chromium | 有，`142.0.7444.59` |
 | 容器内 Chromium 能启动 CDP | 能，`/json/version` 正常 |
-| 容器内 Chromium 能打开豆包 | 能，标题 `豆包 - 字节跳动旗下 AI 智能助手` |
-| 豆包登录方式 | 手机号 / 飞书 / 抖音 / **扫码（App）**；窄视口下不出现扫码入口，宽视口（1280）才有 |
+| 容器内能打开豆包 | 能，标题 `豆包 - 字节跳动旗下 AI 智能助手` |
+| 窄视口下没有扫码入口 | 确认，需 1280 宽才有 |
 | CDP 截图 | 可用，JPEG 约 40–55KB |
-| CDP 点击 / 输入转发 | 可用，点击登录后页面中心亮度 254.7 → 203.1（弹窗遮罩） |
+| CDP 点击转发 | 可用，点击后中心亮度 254.7 → 203.1 |
 
-结论：**容器内自带 Chromium、把画面投到管理页**是 Docker 下唯一稳定成立的登录方案。
+但代价是镜像 **884MB**、需要 `shm_size: 1gb`、每次登录常驻一个浏览器进程。对一个「静态二进制 + 一个页面」的小服务来说太重，最终整体删除（`browser.go`、`browser_test.go`、五个 `/admin/login-browser/*` 路由、投屏前端全部移除）。
 
-### 实现
+### 第三版：直接调用 passport 扫码接口（当前实现）
 
-- `browser.go`：在容器内拉起 Chromium（`--headless=new --no-sandbox`），连上它自己的 DevTools；
-- 固定 `Emulation.setDeviceMetricsOverride` 到 1280×860，使截图像素与点击坐标 1:1 对应；
-- 管理页把截图作为 `<img>` 显示，点击按比例换算成 CSS 像素转发 `Input.dispatchMouseEvent`；
-- 文字通过 `Input.insertText` 输入，回车/回退走 `Input.dispatchKeyEvent`；
-- 每 1.5 秒刷新一帧（已登录后 4 秒），登录态由 `Storage.getCookies` 里是否存在 `sessionid` 判定；
-- 导入成功后**自动关闭浏览器**；15 分钟无操作也会自动关闭；
-- 单实例锁 + 独立 profile（在 `/data` 卷内），避免并发启动或容器重启丢登录态。
+顺着「浏览器到底做了什么」去查，发现它的作用只有两个：调接口拿二维码图片、把图片显示出来。于是中继直接调接口。
+
+对着线上豆包实测（`aid=497858`，桌面 Chrome UA + `Referer: https://www.doubao.com/chat/`）：
+
+| 检查 | 结果 |
+| --- | --- |
+| `GET /passport/web/get_qrcode/?aid=497858&next=…` | 返回 PNG data URI + `token` + `expire_time`（约 60s） |
+| 二维码不是占位图 | `file` 确认 PNG 512×512；像素分析定位图案比例为标准 1:1:3:1:1 |
+| `GET /passport/web/check_qrconnect/…&token=` | `{"status":"new"}` |
+| 不带 `x-tt-passport-csrf-token` 轮询 | `{"error_code":2035,"description":"非法请求"}` |
+| 带上 CSRF 头轮询 | `{"error_code":0,"status":"new"}` |
+| 缺 `next` 参数 | `error_code:3` 缺少参数 |
+| 缺少 `aid` | `error_code:22` 非法应用 |
+| 真正过期的 token | `error_code:2035` 非法请求，不返回新码 |
+| 未知/伪造 token | `error_code:0` + 重新下发一份二维码（自动续期） |
+
+**踩到的坑**：`2035` 同时表示「CSRF 缺失」和「token 过期」，两者无法从响应区分。第一版实现没有带 CSRF 头，结果每次轮询都被判成过期 → 每次都换一张新二维码 → 页面上倒计时永远停在 55 秒、二维码永远扫不上。这个 bug 是在真实容器里连轮询三次、发现 `expires_in` 不下降才暴露的，随后补上 CSRF 头并加了回归测试 `TestQRLoginPollPresentsCSRFToken`（假上游在没有 CSRF 头时同样返回 2035，因此漏掉就会挂测试）。
+
+### 真实 Docker 镜像验证
+
+镜像 `doubao-relay-web:qr`（26.4MB，无浏览器）：
+
+| 检查 | 结果 |
+| --- | --- |
+| 镜像体积 | **26.4MB**（改造前 884MB） |
+| 容器启动 / 登录 | `{"ok":true}` |
+| `POST /admin/qr/start` | 200，`running=true status=new expires_in=55`，返回真实 PNG data URI |
+| 二维码解码 | 512×512 RGB，2657 字节，定位图案 run 为 `1:1:3:1:1` |
+| 连续 4 次轮询（间隔 2s） | 图片 hash **始终不变**，`expires_in` 55→52→50→48 正常递减 |
+| 等待 50s 后再轮询 | 图片 hash 变化（自动换新），`status=new`，无报错 |
+| 前端接入 | Playwright 驱动真实 Chrome：二维码 `<img>` 可见、`src` 为 data URI、220×220 渲染、无 console 错误 |
+| 截图校验 | 裁出二维码区域，暗像素占比 51%，行 run 为 `1:1:3:1:1` |
 
 ### 顺带修掉的两个上游缺陷
 
 1. **账号校验被 307 挡住**：`POST /passport/account/info/v2` 在真实上游 307 到带尾斜杠的同一路径，而客户端原来不跟随重定向，导致每次校验都判「登录态失效」。改为直接请求带尾斜杠的路径，并且只跟随同主机同协议重定向。
 2. **过期会话是 HTTP 200**：上游用 `{"data":{"error_code":13}}` 表示过期，原来只看状态码会误判。现在解析 `error_code` 并标记 `expired`。
 
-### 真实 Docker 镜像验证
+### 仍然没有验证的部分
 
-镜像 `doubao-relay-web:final`（含 Chromium）实际运行：
-
-| 检查 | 结果 |
-| --- | --- |
-| 镜像构建 | 成功 |
-| 容器启动 / `/health` | `{"status":"ok"}` |
-| 镜像内 Chromium | `/usr/bin/chromium` → `Chromium 142.0.7444.59 Alpine Linux` |
-| 「启动登录浏览器」 | 2.1 秒返回，日志记录 pid 与 CDP 端口 |
-| 帧接口 | 返回豆包页面，`url=https://www.doubao.com/chat/`，11 条 Cookie |
-| 点击转发 | 生效，弹窗打开（亮度 254.7 → 203.1） |
-| 注入假 sessionid 后 | `logged_in=true`，13 条 Cookie |
-| 导入 | 落库成功，`source=container-browser`；真实上游返回「会话过期」（说明 307 修复生效，且假 sessionid 被正确识别） |
-| 导入后 | 浏览器进程数 0，日志「已关闭容器内登录浏览器」 |
-
-## 浏览器实测（假上游）
-
-用 Chrome + `playwright-core` 对真实运行实例逐项操作：
-
-| 检查 | 结果 |
-| --- | --- |
-| 未登录访问五个地址 | 均显示登录框，`/admin/ping` 返回 `logged_in:false`，**无 401 网络错误** |
-| 管理密码登录 | 成功进入控制台，标题随页面变化 |
-| 深链与刷新 | `/usage` 刷新后仍停留在「使用记录」 |
-| 账号页 | 2 个账号卡片、调度统计、优先级、Cookie 条数、登录态验证按钮均正常 |
-| 切换调度模式 | 按钮高亮与统计随之更新并持久化 |
-| 「更多操作」 | 可展开，展开期间自动刷新不覆盖 |
-| 试生成 · 文生图 | 生成成功后渲染结果卡片，图片正常加载 |
-| 试生成 · 文生视频 | 轮询后渲染 `<video>` 播放器 |
-| 试生成默认值 | 生图 `Seedream 4.5`、视频 `Seedance 2.0 Mini`、时长 5 秒 |
-| API 接入页 | Base URL 取当前访问地址、curl 示例存在、密钥创建后只回显一次、点「我已保存」后消失 |
-| 使用记录页 | 列出请求、类型过滤生效、可跳转结果 |
-| 移动端 420px | 无横向溢出 |
-| 账号页 CDP 面板 | 显示「已登录豆包 · 5 条 Cookie」，导入按钮可用 |
-| 一键导入 | 点击后账户写入，通知显示昵称与 Cookie 条数 |
-| 手动粘贴入口 | 默认折叠为「手动粘贴 Cookie（备用）」 |
-| 未登录浏览器 | 显示「浏览器已连接，但还没登录豆包」，导入按钮禁用并给出指引 |
-| 未配置 CDP | 显示「未配置调试浏览器」并给出 `.env` 配置示例 |
-| 容器访问宿主机 | `compose.yaml` 增加 `host.docker.internal:host-gateway` |
-| 控制台报错 | **0 条** |
-| 对比度 | 正文 16.27:1、次要文字 7.45:1（均高于 WCAG AA） |
-| 无标签控件 | 0 个 |
+`scanned` / `confirmed` 两个状态以及确认后拿到的 `sessionid`，都需要真人用手机扫一次才会出现，我无法自己产生。这段的落地逻辑按 passport 标准行为实现，并在 `qrlogin_test.go` 里用录制的响应验证（扫码后跟随 `redirect_url` 取 Cookie、要求 `sessionid` + ≥2 条 Cookie）。**真机扫码这一步需要你自己走一遍确认。**
 
 ## 端到端接口实测（假上游）
 

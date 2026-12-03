@@ -104,35 +104,34 @@ RELAY_ADMIN_PASSWORD=... RELAY_MASTER_KEY=... ./relay
 
 ## 添加账号
 
-**默认 Docker 部署，登录也在容器里完成**：中继会在容器内启动一个 Chromium，把画面投到管理页。你用**豆包 App 扫码**即可，不用装浏览器、不用开调试端口、不用手动复制 Cookie。
+**扫码即可，不需要任何浏览器。** 中继直接调用豆包 passport 的扫码接口拿到二维码图片，你在管理页看着它、用豆包 App 扫一下就行。容器里不跑 Chromium，也不读你电脑上的浏览器。
 
 ### 步骤
 
 1. 打开管理页 `http://服务器IP:8317`，登录。
-2. 「账号」页 → **启动登录浏览器**。
-3. 页面会出现容器内浏览器的实时画面（约 1.5 秒刷新一次）。
-4. 点画面里的「登录」，选择**扫码登录**，用豆包 App 扫描。
-5. 登录成功后状态变成「已检测到登录」，点 **我已登录，导入账号**。
+2. 「账号」页 → **取得二维码**。
+3. 页面出现二维码（60 秒有效，过期会**自动换新**，不用你手动刷新）。
+4. 用豆包 App 扫码，在手机上点确认。
+5. 页面显示「扫码成功」后，点 **保存账号**。
 
-导入后容器会自动关掉浏览器并回收资源。整条链路只读账号信息接口验证登录态，**不消耗生成额度**。
+保存后中继会用账号信息接口验证登录态，**不消耗生成额度**。凭据整个 Cookie 以 AES-GCM 加密落盘，不会回显。
 
-### 为什么不是「连宿主机浏览器」
+### 扫码登录是怎么做的
 
-容器里的 `127.0.0.1` 不是你的电脑，宿主机的 Chrome 调试端口在容器内通常连不通；即使连上，Chrome 的 DevTools 也会拒绝非 `localhost` 的 Host 头（实测返回 500）。所以容器内自带浏览器是唯一在 Docker 里稳定成立的方案，代价是镜像多约 200MB。
+浏览器在登录里做的事，其实只有两件：调用接口拿二维码图片、把图片显示出来。既然如此，中继直接调接口即可：
 
-### 在画面里操作
-
-画面是真实浏览器，点击位置会 1:1 转发：
-
-| 操作 | 说明 |
+| 接口 | 作用 |
 | --- | --- |
-| 点击 | 直接点画面任意位置 |
-| 输入 | 先在画面里点中输入框，再在下方输入并点「输入」 |
-| 回车 / 回退 | 对应的按钮，用于提交短信验证码等 |
+| `GET /passport/web/get_qrcode/` | 返回 PNG 二维码（base64 data URI）和一次性 token |
+| `GET /passport/web/check_qrconnect/` | 返回 `status`：`new` / `scanned` / `confirmed` / `expired` |
+
+两个接口都要求 `aid=497858` 和 `next=https://www.doubao.com/chat/`。轮询 `check_qrconnect` 时必须带上 `get_qrcode` 下发的 `passport_csrf_token`（放在 `x-tt-passport-csrf-token` 头里），否则豆包返回 `非法请求（2035）`——这个码和「二维码过期」是同一个，**漏了这个头会导致每次轮询都换一张图，二维码永远扫不上**。
+
+> 验证边界：`new`、`expired`、`2035` 三种状态都是对着线上接口实测抓的（见 `VALIDATION.md`）。扫码确认后的 cookie 落地路径按 passport 的标准行为实现，`qrlogin_test.go` 里用录制的响应做回归；这一段的真机扫码需要你自己走一遍确认。
 
 ### 备用：手动粘贴 Cookie
 
-没有 Chromium 的自建镜像、或不想用容器浏览器时，展开「手动粘贴 Cookie（备用）」：浏览器登录 <https://www.doubao.com/chat/> → DevTools → Application → Cookies → 复制包含 `sessionid`、`ttwid`、`passport_csrf_token` 的整段 → 粘贴保存。
+如果扫码这条链路在你的网络环境下走不通，展开「手动粘贴 Cookie（备用）」：先在浏览器登录 <https://www.doubao.com/chat/> → DevTools → Application → Cookies → 复制包含 `sessionid`、`ttwid`、`passport_csrf_token` 的整段 → 粘贴保存。
 
 **必须贴整段，不能只贴 sessionid**：豆包会校验浏览器指纹，只有 sessionid 时更容易触发 `710022004`。
 
@@ -140,7 +139,7 @@ RELAY_ADMIN_PASSWORD=... RELAY_MASTER_KEY=... ./relay
 
 账号卡片会显示「登录态失效」并标红。豆包用 `error_code: 13` 表示会话过期，中继把它和网络问题区分开：
 
-- **登录态失效**：重新走一次上面的扫码流程，覆盖原账号。
+- **登录态失效**：重新走一次扫码流程，覆盖原账号。
 - **上游超时 / 连不上**：网络问题，重试即可，不用重新登录。
 
 ---
@@ -251,31 +250,27 @@ curl http://192.168.1.10:8317/v1/videos/generations \
 | `RELAY_IMAGE_TIMEOUT_SEC` | `300` | 生图流水线超时 |
 | `RELAY_VIDEO_TIMEOUT_SEC` | `900` | 视频提交 + 轮询总预算 |
 | `RELAY_SECURE_COOKIE` | `false` | 经 HTTPS 反代时设为 `true` |
-| `RELAY_BROWSER_BIN` | 自动探测 | 登录用 Chromium 路径 |
 | `DOUBAO_CDP_URL` | 空 | 可选：读宿主机已登录浏览器的调试端口（原生部署时更方便） |
 | `DOUBAO_UPSTREAM` | `https://www.doubao.com` | 仅用于联调与测试 |
 | `TZ` | `Asia/Shanghai` | 日志与时间显示 |
 
 ---
 
-## 风控与登录浏览器
+## 风控
 
-豆包对「非浏览器」请求打分很低，典型症状是 `710022004` 或 `shark_admin`。中继的 HTTP 链路已按浏览器行为构造（19 位设备号、`samantha_web=1`、CSRF 头、浏览器 UA 与 `agw-js-conv`），并携带从登录浏览器导出的**完整 Cookie**。
+豆包对「非浏览器」请求打分很低，典型症状是 `710022004` 或 `shark_admin`。中继的 HTTP 链路已按浏览器行为构造（19 位设备号、`samantha_web=1`、CSRF 头、浏览器 UA 与 `agw-js-conv`），并携带完整 Cookie（`sessionid` + `ttwid` + `passport_csrf_token`）。
 
-**登录浏览器**（容器内 Chromium）只用于**获取登录态**。拿到 Cookie 后它就关闭，正常请求仍由 Go 直接发出。
+**扫码登录只负责拿到登录态。** 拿到 Cookie 后，正常请求仍由 Go 直接发出，全程没有浏览器参与。
 
-### 相关环境变量
+### 可选：借宿主机浏览器的调试端口
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `RELAY_BROWSER_BIN` | 自动探测 | Chromium 路径；镜像内固定 `/usr/bin/chromium` |
-| — | 15 分钟 | 登录浏览器空闲超时后自动关闭，避免忘记关页面时长期占用进程 |
+如果你更希望登录态直接来自一个真实浏览器，可以设置 `DOUBAO_CDP_URL`（例如 `http://127.0.0.1:9222`）指向一个开了 `--remote-debugging-port` 的 Chrome，中继会从那个浏览器读 Cookie。这是**可选的进阶路径**，默认关闭。
+
+> 注意：容器里的 `127.0.0.1` 不是宿主机，宿主机 Chrome 的调试端口在容器内通常连不通；即使连上，Chrome 的 DevTools 也会拒绝非 `localhost` 的 `Host` 头（实测返回 500）。所以这条路径只在「中继直接跑在宿主机上」时比较实用。默认部署不需要它。
 
 ### 镜像体积
 
-内置 Chromium 的镜像约 **884MB**（已删掉 headless 用不到的 Mesa/LLVM/DRI）。若你的宿主机已有可用浏览器，可自行改 Dockerfile 去掉 `chromium` 包并设置 `RELAY_BROWSER_BIN`——但此时「启动登录浏览器」会用不了，只能手动粘贴 Cookie。
-
-> 容器需要足够的 `/dev/shm`，`compose.yaml` 已设 `shm_size: 1gb`；用 `docker run` 手动启动时请加 `--shm-size=1g`，否则 Chromium 可能崩溃。
+镜像约 **26MB**，只有一个静态编译的 Go 二进制 + ca-certificates + tzdata。没有 Chromium、没有字体、不需要放大 `/dev/shm`。
 
 ---
 
@@ -295,9 +290,8 @@ curl http://192.168.1.10:8317/v1/videos/generations \
 
 这一节只写当前真实状态，不承诺未验证的能力。
 
-- **未用真实账号完成一次扫码登录。** 容器内浏览器、截图、点击转发、Cookie 读取、导入落库、自动关闭浏览器这条链路已在真实 Docker 镜像里逐段验证（用注入的假 sessionid 走完全流程，真实上游正确返回「会话过期」）；唯独「真人扫码」这一步需要你自己完成。
-- **镜像体积。** 内置 Chromium 使镜像约增 200MB。
-- **登录浏览器只用于登录。** 拿到 Cookie 后即关闭；上游请求仍由 Go 直接发出，没有页面内 `fetch` 传输层。
+- **未用真实账号完成一次扫码登录。** 取二维码、轮询状态、过期自动换新、CSRF 头、导入落库这条链路已在真实 Docker 镜像里对着线上豆包接口逐段验证过；`new` / `expired` / `2035` 三种状态是实测抓的。唯独「真人扫码确认之后拿到的 sessionid」这一步我无法自己产生，需要你走一遍确认。
+- **扫码只用于登录。** 拿到 Cookie 后会话即丢弃；上游请求仍由 Go 直接发出，没有页面内 `fetch` 传输层。
 - **参考图依赖豆包 ImageX。** 上传链路（`prepare_upload` → `ApplyImageUpload` → TOS → `CommitImageUpload`）按参考项目实现，但没有对它做过真实调用验证；失败时该张参考图会被静默跳过（与参考项目一致）。
 - **参考图不做回放。** 中继不保存你上传的参考图，管理页也无法回看。
 - **视频可能超时。** 长任务在上游排队超过 `RELAY_VIDEO_TIMEOUT_SEC` 会返回失败，需要到豆包网页端取片。

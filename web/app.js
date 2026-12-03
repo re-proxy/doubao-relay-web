@@ -599,11 +599,11 @@ function cookiePanel() {
   const info = el('div');
   info.append(
     el('h2', '添加账号'),
-    el('p', '推荐用「从浏览器导入」：中继直接读取你已登录豆包的 Chrome/Edge，不用手动翻 DevTools 找 Cookie。凭据以 AES-GCM 加密保存，不会回显。', 'panelHint'),
+    el('p', '用手机扫码即可添加账号，不需要在电脑上准备浏览器。凭据以 AES-GCM 加密保存，不会回显。', 'panelHint'),
   );
   head.append(info);
   box.append(head);
-  box.append(loginBrowserPanel());
+  box.append(qrPanel());
 
   const details = el('details', undefined, 'manualPanel');
   const summary = el('summary', '手动粘贴 Cookie（备用）');
@@ -656,193 +656,154 @@ function cookiePanel() {
 }
 
 /* 容器内浏览器登录：直接在这个页面里显示并操作容器中的 Chromium */
-let loginBrowserTimer = null;
+let qrTimer = null;
 
-function stopLoginBrowserPolling() {
-  if (loginBrowserTimer) {
-    clearTimeout(loginBrowserTimer);
-    loginBrowserTimer = null;
+function stopQRPolling() {
+  if (qrTimer) {
+    clearTimeout(qrTimer);
+    qrTimer = null;
   }
 }
 
-function loginBrowserPanel() {
-  const box = el('div', undefined, 'cdpPanel');
-  const intro = el('p', '中继会在容器内启动一个浏览器，直接显示在下方。用豆包 App 扫码即可登录，不用打开开发者工具、也不用手动复制 Cookie。', 'panelHint');
-  box.append(intro);
+// 扫码登录：中继直接调用豆包的 passport 接口拿二维码图片，你的手机扫码即可。
+// 容器里不再跑浏览器，所以这里只有一张 <img> 和一个状态轮询。
+function qrPanel() {
+  const box = el('section', undefined, 'panel qrPanel');
+  const head = el('div', undefined, 'panelHead');
+  head.append(
+    el('div', undefined, undefined, [
+      el('h2', '扫码登录'),
+      el('p', '点「取得二维码」，用已登录豆包的手机 App 扫码确认即可，全程不需要电脑上的浏览器。', 'panelHint'),
+    ]),
+  );
+  box.append(head);
 
-  const row = el('div', undefined, 'cdpRow');
-  const status = el('div', undefined, 'cdpStatus');
-  status.append(el('span', undefined, 'dot off'), el('span', '浏览器未启动'));
-  const actions = el('div', undefined, 'actions');
-  const startBtn = el('button', '启动登录浏览器', 'primary');
-  startBtn.type = 'button';
-  const stopBtn = el('button', '关闭浏览器');
-  stopBtn.type = 'button';
-  stopBtn.hidden = true;
-  actions.append(startBtn, stopBtn);
-  row.append(status, actions);
-  box.append(row);
+  const view = el('div', undefined, 'qrView');
+  const img = el('img', undefined, 'qrShot');
+  img.alt = '豆包登录二维码';
+  img.hidden = true;
+  const hint = el('div', '等待二维码…', 'qrHint');
+  view.append(img, hint);
 
-  const view = el('div', undefined, 'loginView');
-  view.hidden = true;
-  const img = el('img');
-  img.alt = '容器内豆包登录页';
-  img.className = 'loginShot';
-  view.append(img);
-  const hint = el('p', undefined, 'fine');
-  hint.hidden = true;
-  box.append(view, hint);
+  const status = el('div', undefined, 'qrStatus');
+  const actions = el('div', undefined, 'qrActions');
+  const btnStart = el('button', '取得二维码', 'primary');
+  const btnImport = el('button', '保存账号', 'primary');
+  const btnStop = el('button', '取消');
+  btnImport.hidden = true;
+  actions.append(btnStart, btnImport, btnStop);
+  box.append(view, status, actions);
 
-  const actionsRow = el('div', undefined, 'actions loginActions');
-  actionsRow.hidden = true;
-  const typeField = el('input');
-  typeField.placeholder = '选中输入框后在这里输入文字，回车提交';
-  typeField.className = 'loginTypeInput';
-  const typeBtn = el('button', '输入');
-  typeBtn.type = 'button';
-  const enterBtn = el('button', '回车');
-  enterBtn.type = 'button';
-  const backBtn = el('button', '回退');
-  backBtn.type = 'button';
-  const importBtn = el('button', '我已登录，导入账号', 'primary');
-  importBtn.type = 'button';
-  importBtn.disabled = true;
-  actionsRow.append(typeField, typeBtn, enterBtn, backBtn, importBtn);
-  box.append(actionsRow);
-
-  const sendInput = (payload) =>
-    action(async () => {
-      await api('login-browser/input', payload);
-      // One immediate frame so the operator sees the effect of their own action.
-      await step();
-    });
-
-  typeBtn.onclick = () => {
-    const text = typeField.value;
-    if (!text) return;
-    typeField.value = '';
-    sendInput({ action: 'type', text });
+  const setStatus = (text, cls) => {
+    status.textContent = text || '';
+    status.className = 'qrStatus' + (cls ? ' ' + cls : '');
   };
-  typeField.onkeydown = (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      typeBtn.click();
+
+  const render = (f) => {
+    if (!f || !f.running) {
+      img.hidden = true;
+      img.removeAttribute('src');
+      hint.hidden = false;
+      hint.textContent = '等待二维码…';
+      btnStart.disabled = false;
+      btnImport.hidden = true;
+      return;
     }
-  };
-  enterBtn.onclick = () => sendInput({ action: 'key', key: 'Enter' });
-  backBtn.onclick = () => sendInput({ action: 'key', key: 'Backspace' });
+    if (f.image) {
+      img.src = f.image;
+      img.hidden = false;
+      hint.hidden = true;
+    }
+    btnStart.disabled = true;
 
-  importBtn.onclick = () =>
-    action(async () => {
-      importBtn.disabled = true;
-      try {
-        const r = await api('login-browser/import', {});
-        stopLoginBrowserPolling();
-        await refresh();
-        if (r.check && r.check.ok) {
-          notice('已导入账号「' + (r.check.nickname || '未命名') + '」，' + (r.cookie_count || 0) + ' 条 Cookie');
-        } else {
-          notice('已保存，但账号验证未通过：' + (r.check?.error || '未知原因'), true);
-        }
-      } finally {
-        importBtn.disabled = false;
-      }
-    });
-
-  // Clicking the screenshot maps straight onto CSS pixels of the emulated viewport.
-  img.onclick = (e) => {
-    const rect = img.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * Number(img.dataset.w || 1280);
-    const y = ((e.clientY - rect.top) / rect.height) * Number(img.dataset.h || 860);
-    sendInput({ action: 'click', x: Math.round(x), y: Math.round(y) });
+    if (f.logged_in) {
+      setStatus('扫码成功，点「保存账号」完成添加。', 'ok');
+      btnImport.hidden = false;
+      btnStop.textContent = '取消';
+      return;
+    }
+    btnImport.hidden = true;
+    switch (f.status) {
+      case 'scanned':
+        setStatus('已扫码，请在手机上点确认。', 'ok');
+        break;
+      case 'expired':
+        setStatus('二维码已过期，正在刷新…');
+        break;
+      default:
+        setStatus(f.expires_in > 0 ? `请用豆包 App 扫码，${f.expires_in} 秒内有效。` : '请用豆包 App 扫码。');
+    }
+    if (f.error) setStatus(f.error, 'err');
   };
 
-  const setStatus = (state, text) => {
-    status.replaceChildren();
-    status.append(el('span', undefined, 'dot' + (state === 'on' ? '' : state === 'warn' ? ' warn' : ' off')), el('span', text));
-  };
-
-  async function step() {
-    stopLoginBrowserPolling();
+  const poll = async () => {
     try {
-      const f = await api('login-browser/frame');
-      if (!f.running) {
-        view.hidden = true;
-        actionsRow.hidden = true;
-        stopBtn.hidden = true;
-        importBtn.disabled = true;
-        setStatus('off', '浏览器未启动');
-        startBtn.disabled = false;
+      const f = await api('qr/status');
+      render(f);
+      if (f && f.logged_in) {
+        // 已登录后不必再频繁轮询，只等用户点保存。
+        qrTimer = setTimeout(poll, 5000);
         return;
       }
-      startBtn.disabled = true;
-      stopBtn.hidden = false;
-      view.hidden = !f.image;
-      actionsRow.hidden = false;
-      stopBtn.hidden = false;
-      if (f.image) {
-        img.src = f.image;
-        img.dataset.w = f.width || 1280;
-        img.dataset.h = f.height || 860;
-      }
-      importBtn.disabled = !f.logged_in;
-      if (f.logged_in) {
-        setStatus('on', '已检测到登录（' + (f.cookie_count || 0) + ' 条 Cookie）· 点「导入账号」完成');
-      } else {
-        setStatus('warn', '等待登录 · ' + (f.title || '豆包'));
-      }
-      if (f.error) {
-        hint.hidden = false;
-        hint.textContent = f.error;
-      } else {
-        hint.hidden = true;
-      }
-      // Keep polling while the view is on screen so the QR code stays usable.
-      loginBrowserTimer = setTimeout(step, f.logged_in ? 4000 : 1500);
+      qrTimer = setTimeout(poll, 2000);
     } catch (error) {
-      setStatus('off', '连接中断：' + error.message);
-      loginBrowserTimer = setTimeout(step, 4000);
+      setStatus(String(error.message || error), 'err');
+      qrTimer = setTimeout(poll, 4000);
     }
-  }
+    // 页面切走后不要继续轮询已脱离文档的节点。
+    if (qrTimer && !document.body.contains(img)) stopQRPolling();
+  };
 
-  startBtn.onclick = () =>
-    action(async () => {
-      startBtn.disabled = true;
-      setStatus('warn', '正在启动容器内浏览器…');
-      try {
-        await api('login-browser/start', {});
-        await step();
-      } catch (error) {
-        setStatus('off', '启动失败');
-        hint.hidden = false;
-        hint.textContent = error.message;
-      } finally {
-        startBtn.disabled = false;
-      }
-    });
-
-  stopBtn.onclick = () =>
-    action(async () => {
-      stopLoginBrowserPolling();
-      await api('login-browser/stop', {});
-      view.hidden = true;
-      actionsRow.hidden = true;
-      setStatus('off', '浏览器已关闭');
-      startBtn.disabled = false;
-      stopBtn.hidden = true;
-    });
-
-  // Resume polling if this panel is re-rendered while a browser is running.
-  Promise.resolve().then(async () => {
+  btnStart.addEventListener('click', async () => {
+    btnStart.disabled = true;
+    setStatus('正在获取二维码…');
     try {
-      const f = await api('login-browser/frame');
-      if (f.running) await step();
+      const f = await api('qr/start', {});
+      render(f);
+      stopQRPolling();
+      qrTimer = setTimeout(poll, 1500);
     } catch (error) {
-      /* not logged in yet */
+      setStatus(String(error.message || error), 'err');
+      btnStart.disabled = false;
     }
-    // Never leave a timer attached to a detached DOM node.
-    if (loginBrowserTimer && !document.body.contains(img)) stopLoginBrowserPolling();
   });
+
+  btnImport.addEventListener('click', async () => {
+    btnImport.disabled = true;
+    try {
+      const r = await api('qr/import', {});
+      stopQRPolling();
+      const who = r.check && r.check.nickname ? r.check.nickname : '账号';
+      setStatus(r.replaced ? `${who} 已更新。` : `${who} 已添加。`, 'ok');
+      render(null);
+      await refreshAll();
+    } catch (error) {
+      setStatus(String(error.message || error), 'err');
+    } finally {
+      btnImport.disabled = false;
+    }
+  });
+
+  btnStop.addEventListener('click', async () => {
+    stopQRPolling();
+    try {
+      await api('qr/stop', {});
+    } catch (error) {
+      /* 取消失败不影响界面复位 */
+    }
+    render(null);
+    setStatus('');
+  });
+
+  // 恢复上次未完成的登录（例如刷新页面）。
+  api('qr/status')
+    .then((f) => {
+      if (f && f.running) {
+        render(f);
+        qrTimer = setTimeout(poll, 2000);
+      }
+    })
+    .catch(() => {});
 
   return box;
 }
